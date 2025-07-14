@@ -1,0 +1,14 @@
+[
+    {
+        "query": "4k nature",
+        "max_results": 10
+    },
+    {
+        "query": "4k forest",
+        "max_results": 5
+    },
+    {
+        "query": "4k ocean",
+        "max_results": 8
+    }
+]
