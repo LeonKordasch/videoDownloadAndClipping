@@ -12,6 +12,8 @@ TEMP_DIR = "./temp"
 MAX_DURATION = 7 * 3600  # Skip videos >7 hours
 SAMPLE_DURATION = 120  # 2-minute sample for videos >1h
 MIN_SCENE_CHANGES = 5  # Minimum scene cuts to qualify as "dynamic"
+MIN_SEGMENT_LENGTH = 5
+
 
 # Ensure directories exist
 os.makedirs(OUTPUT_CLIPS_DIR, exist_ok=True)
@@ -46,23 +48,36 @@ def is_video_dynamic(video_path):
     return scene_changes >= MIN_SCENE_CHANGES
 
 def download_full_video(url):
-    """Download full video in 4K60 SDR (VP9/AV1 preferred)."""
-    ydl_opts = {
-        'format': (
-            # 4K60 VP9/AV1 SDR preferred
-            'bestvideo[width=3840][height=2160][fps=60][vcodec^=vp9][hdr<=0]+bestaudio/'
-            'bestvideo[width=3840][height=2160][fps=60][vcodec^=av01][hdr<=0]+bestaudio/'
-            # 4K60 any codec
-            'bestvideo[width=3840][height=2160][fps=60]+bestaudio/'
-        ),
-        'outtmpl': f'{TEMP_DIR}/%(id)s.%(ext)s',
-        'quiet': True,
-        'merge_output_format': 'mp4',
-    }
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        return f"{TEMP_DIR}/{info['id']}.{info['ext']}"
+    with YoutubeDL({'quiet': True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+        formats = info['formats']
 
+        # Prefer: 4K60, VP9/AV1, SDR (exclude HDR by dynamic_range or format_note)
+        preferred_formats = [
+            f for f in formats
+            if f.get('height') == 2160 and
+               f.get('fps') == 60 and
+               f.get('vcodec', '').startswith(('vp9', 'av01')) and
+               'hdr' not in (f.get('format_note', '') or '').lower() and
+               not f.get('dynamic_range', '').lower().startswith('hdr')
+        ]
+
+        if not preferred_formats:
+            print("No SDR 4K60 formats found.")
+
+        best = sorted(preferred_formats, key=lambda f: f.get('tbr', 0), reverse=True)[0]
+
+        # Download the selected video + best audio
+        ydl_opts = {
+            'format': f"{best['format_id']}+bestaudio",
+            'outtmpl': f"{TEMP_DIR}/{info['id']}.{info['ext']}",
+            'quiet': True,
+        }
+
+        with YoutubeDL(ydl_opts) as downloader:
+            downloader.download([url])
+
+        return f"{TEMP_DIR}/{info['id']}.{info['ext']}"
 
 def detect_scenes(video_path):
     threshold = 0.15
@@ -71,7 +86,7 @@ def detect_scenes(video_path):
         "-hide_banner",
         "-loglevel", "info",
         "-i", str(video_path),
-        "-vf", f"scale=iw/4:ih/4,select='gt(scene,{threshold})',showinfo",
+        "-vf", f"scale=iw/8:ih/8,select='gt(scene,{threshold})',showinfo",
         "-an",
         "-f", "null",
         "-"
@@ -79,32 +94,67 @@ def detect_scenes(video_path):
     result = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
     return sorted([float(match) for match in re.findall(r'pts_time:(\d+\.\d+)', result.stderr)])
 
-def export_clips(video_path, timestamps):
-    """Export clips and delete original."""
-    base_name = os.path.splitext(os.path.basename(video_path))[0]
-    for i, (start, end) in enumerate(zip(timestamps[:-1], timestamps[1:])):
-        if end - start < 5.0:  # Skip very short segments
-            continue
-        clip_path = f"{OUTPUT_CLIPS_DIR}/{base_name}_clip_{i:03d}.mp4"
-        subprocess.run([
-            'ffmpeg', '-y',
-            '-i', video_path,
-            '-ss', str(start),
-            '-to', str(end),
-            '-c:v', 'libx264',
-            '-pix_fmt', 'yuv420p',
-            '-crf', '18',
-            '-preset', 'veryfast',
-            '-c:a', 'copy',
-            clip_path
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def segment_scenes(cut_timestamps, clip_length=5.0):
+    segments = []
+    cut_timestamps = sorted(cut_timestamps)
 
-    #os.remove(video_path)  # Clean up original
+    if not cut_timestamps or cut_timestamps[0] != 0.0:
+        cut_timestamps.insert(0, 0.0)
+
+    for i in range(len(cut_timestamps) - 1):
+        start = cut_timestamps[i]
+        next_cut = cut_timestamps[i + 1]
+        duration = next_cut - start
+
+        # Nur verwenden, wenn genug Platz für genau 5 Sekunden ist
+        if duration >= clip_length:
+            end = start + clip_length
+            segments.append({
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "duration": round(clip_length, 3),
+                "type": "fixed_5s_clip"
+            })
+
+    return segments
+
+def export_clip_ffmpeg(input_path, start, end, output_path):
+    try:
+        command = [
+            "ffmpeg",
+            "-y",
+            "-i", input_path,
+            "-ss", str(start),
+            "-to", str(end),
+            "-c","copy",
+            output_path
+        ]
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        print(f"❌ Fehler beim Export mit FFmpeg: {e}")
+
+def export_all_clips(video_path, segments):
+    base_name = os.path.splitext(os.path.basename(video_path))[0]
+    output_dir = "./video_clips"
+    tight_dir = "./tight_clips"
+    os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(tight_dir, exist_ok=True)
+
+    for i, seg in enumerate(segments):
+        clip_name = f"{base_name}_clip_{i:04d}.mp4"
+        out_path = os.path.join(output_dir, clip_name)
+        export_clip_ffmpeg(video_path, seg["start"], seg["end"], out_path)
+
+#        if seg["tight"]:
+#            tight_path = os.path.join(tight_dir, clip_name)
+#            export_clip_ffmpeg(video_path, seg["start"], seg["end"], tight_path)
+
+
 
 def process_video(url):
     """Process a single video from valid_urls.json."""
     # Step 1: Get metadata (no download)
-    with YoutubeDL({'quiet': True}) as ydl:
+    '''with YoutubeDL({'quiet': True}) as ydl:
         info = ydl.extract_info(url, download=False)
         duration = info.get('duration', 0)
         
@@ -116,7 +166,7 @@ def process_video(url):
             sample_path = download_sample(url)
             if not is_video_dynamic(sample_path):
                 print(f"⏭️ Skipping (static): {url}")
-                return False
+                return False'''
     
     # Step 2: Download full video
     print(f"⬇️ Downloading: {url}")
@@ -126,11 +176,12 @@ def process_video(url):
     timestamps = detect_scenes(video_path)
     if len(timestamps) < 2:  # No scenes detected
         print(f"⏭️ Skipping (no scenes): {url}")
-        #os.remove(video_path)
+        os.remove(video_path)
         return False
     
     print(f"✂️ Clipping into {len(timestamps)-1} segments...")
-    export_clips(video_path, timestamps)
+    segments = segment_scenes(timestamps)
+    export_all_clips(video_path, segments)
     #os.remove(video_path)
     return True
 
