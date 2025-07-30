@@ -1,0 +1,43 @@
+[
+    {
+        "query": "4k nature landscape",
+        "max_results": 10
+    },
+    {
+        "query": "4k forest sounds",
+        "max_results": 5
+    },
+    {
+        "query": "4k ocean waves",
+        "max_results": 8
+    },
+    {
+        "query": "4k aerial drone footage",
+        "max_results": 7
+    },
+    {
+        "query": "4k city night timelapse",
+        "max_results": 6
+    },
+    {
+        "query": "4k mountain scenery",
+        "max_results": 9
+    },
+    {
+        "query": "4k underwater life",
+        "max_results": 5
+    },
+    {
+        "query": "4k space galaxy",
+        "max_results": 4
+    },
+    {
+        "query": "4k relaxation video",
+        "max_results": 10
+    },
+    {
+        "query": "4k fireplace loop",
+        "max_results": 3
+    }
+]
+
